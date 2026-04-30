@@ -17,7 +17,7 @@ def _layernorm_forward(
     x_ptr += row * stride_M
     y_ptr += row * stride_M
 
-    sum_accumulator = tl.zeros((BLOCK_SIZE), dtype=tl.float32)
+    sum_accumulator = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
     for offset in range(0, N, BLOCK_SIZE):
         cols = offset + tl.arange(0, BLOCK_SIZE)
         x = tl.load(x_ptr + cols, mask=cols < N, other=0.0).to(tl.float32)
@@ -25,7 +25,7 @@ def _layernorm_forward(
 
     mean = tl.sum(sum_accumulator, axis=0) / N
     
-    acc = tl.zeros((BLOCK_SIZE), dtype=tl.float32)
+    acc = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
     for offset in range(0, N, BLOCK_SIZE):
         cols = offset + tl.arange(0, BLOCK_SIZE)
         x = tl.load(x_ptr + cols, mask=cols < N, other=0.0).to(tl.float32)
@@ -51,7 +51,95 @@ def _layernorm_forward(
         tl.store(y_ptr + cols, y, mask=mask)
 
 
+
+@triton.jit
+def _layernorm_backward_dLdx(
+    x_ptr, dLdx_ptr, dLdy_ptr,
+    w_ptr, dLdw_inter_ptr, dLdb_inter_ptr,
+    mean_ptr, rstd_ptr,
+    locks_ptr,
+    stride, N,
+    GROUP_SIZE: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+):
+    PID = tl.program_id(0)
+    cols = tl.arange(0, BLOCK_SIZE_N)
+    mask = cols < N
+    x_ptr += PID * stride
+    dLdx_ptr += PID * stride
+    dLdy_ptr += PID * stride
+
+    x = tl.load(x_ptr + cols, mask=mask, other=0.).to(tl.float32)
+    dLdy = tl.load(dLdy_ptr + cols, mask=mask, other=0.).to(tl.float32)
+    w = tl.load(w_ptr + cols, mask=mask).to(tl.float32)
+    mean = tl.load(mean_ptr + PID)
+    rstd = tl.load(rstd_ptr + PID)
+
+    x_normed = tl.where(mask, (x-mean)*rstd, 0.)
+    dydx_normed = tl.where(mask, w * dLdy, 0.)
+    c1 = tl.sum(x_normed * dydx_normed, axis=0) / N
+    c2 = tl.sum(dydx_normed, axis=0) / N
+    dLdx = (dydx_normed - (x_normed * c1 + c2)) * rstd
+
+    tl.store(dLdx_ptr + cols, dLdx, mask=mask)
+
+    dLdw_cont = (dLdy * x_normed).to(w.dtype)
+    dLdb_cont = dLdy.to(w.dtype)
     
+    lock_id = PID % GROUP_SIZE
+    locks_ptr += lock_id
+    count_ptr = locks_ptr + GROUP_SIZE
+
+    dLdw_inter_ptrs = dLdw_inter_ptr + lock_id * N + cols
+    dLdb_inter_ptrs = dLdb_inter_ptr + lock_id * N + cols
+
+    while tl.atomic_cas(locks_ptr, 0, 1) == 1:
+        pass
+
+    count = tl.load(count_ptr)
+    if count == 0:
+        tl.atomic_xchg(count_ptr, 1)
+    else:
+        dLdw_cont += tl.load(dLdw_inter_ptrs, mask=mask)
+        dLdb_cont += tl.load(dLdb_inter_ptrs, mask=mask)
+
+    tl.store(dLdw_inter_ptrs, dLdw_cont, mask=mask)
+    tl.store(dLdb_inter_ptrs, dLdb_cont, mask=mask)
+
+    tl.atomic_xchg(locks_ptr, 0)
+
+
+@triton.jit
+def _layernorm_backward_dLdw_dLdb(
+    dLdw_inter_ptr, dLdb_inter_ptr,
+    dLdw_ptr, dLdb_ptr,
+    GROUP_SIZE, N,
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+):
+    PID = tl.program_id(0)
+    col_offsets = PID * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
+
+    dLdw_acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+    dLdb_acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+
+    for i in range(0, GROUP_SIZE, BLOCK_SIZE_M):
+        row_offsets = i + tl.arange(0, BLOCK_SIZE_M)
+        mask = (row_offsets[:, None] < GROUP_SIZE) & (col_offsets[None, :] < N)
+        offsets = row_offsets[:, None] * N + col_offsets[None, :]
+
+        dLdw_acc += tl.load(dLdw_inter_ptr + offsets, mask=mask, other=0.0)
+        dLdb_acc += tl.load(dLdb_inter_ptr + offsets, mask=mask, other=0.0)
+
+    dLdw_chunk = tl.sum(dLdw_acc, axis=0)
+    dLdb_chunk = tl.sum(dLdb_acc, axis=0)
+
+    tl.store(dLdw_ptr + col_offsets, dLdw_chunk, mask=col_offsets < N)
+    tl.store(dLdb_ptr + col_offsets, dLdb_chunk, mask=col_offsets < N)
+
+
+
+
 
 class LayerNorm(torch.autograd.Function):
     @staticmethod
@@ -91,15 +179,51 @@ class LayerNorm(torch.autograd.Function):
         return y
 
     @staticmethod
-    def backward(
+    def backward(ctx, dLdy):
+        x, w, b, mean, rstd = ctx.saved_tensors
+        M, N = x.reshape(-1, x.shape[-1]).shape
 
-    )
+        dLdx = torch.empty_like(x)
+        dLdw = torch.empty_like(w)
+        dLdb = torch.empty_like(b)
+
+        GROUP_SIZE = 64
+        if N <= 8192: GROUP_SIZE = 96
+        if N <= 4096: GROUP_SIZE = 128
+        if N <= 1024: GROUP_SIZE = 256
+
+        dLdw_inter = torch.zeros((GROUP_SIZE, N), dtype=x.dtype, device=w.device)
+        dLdb_inter = torch.zeros((GROUP_SIZE, N), dtype=x.dtype, device=b.device)
+
+        locks = torch.zeros(2 * GROUP_SIZE, dtype=torch.int32, device=w.device)
+
+        _layernorm_backward_dLdx[(M,)](
+            x, dLdx, dLdy, w, dLdw_inter, dLdb_inter, mean, rstd, locks,
+            x.stride(0), N,
+            GROUP_SIZE=GROUP_SIZE,
+            BLOCK_SIZE_N=ctx.BLOCK_SIZE,
+            num_warps=ctx.num_warps,
+        )
+
+        grid = lambda meta: (triton.cdiv(N, meta["BLOCK_SIZE_N"]),)
+        _layernorm_backward_dLdw_dLdb[grid](
+            dLdw_inter, dLdb_inter, dLdw, dLdb,
+            min(GROUP_SIZE, M), N,
+            BLOCK_SIZE_M=32,
+            BLOCK_SIZE_N=128,
+        )
+
+        return dLdx, None, dLdw, dLdb, None
+
+layernorm = LayerNorm.apply
+
+
 
 def test_layernorm_kernel(M, N, dtype, eps=1e-5, device=DEVICE):
     x = -2.3 + 0.5 * torch.randn(M, N, device=device, dtype=dtype)
+    weight = torch.randn((N,), device=device, dtype=dtype, requires_grad=True)
+    bias = torch.randn((N,), device=device, dtype=dtype, requires_grad=True)
     x.requires_grad_(True)
-    weight = torch.randn((N,), device=device, dtype=dtype)
-    bias = torch.randn((N,), device=device, dtype=dtype)
 
     y_tri = layernorm(x, (N, ), weight, bias, eps)
     y_ref = torch.nn.functional.layer_norm(x, (N, ), weight, bias, eps).to(device)
@@ -121,3 +245,57 @@ def test_layernorm_kernel(M, N, dtype, eps=1e-5, device=DEVICE):
     print("pass backward")
 
 
+@triton.testing.perf_report(
+    triton.testing.Benchmark(
+        x_names=['N'],
+        x_vals=[512 * i for i in range(2, 32)], # if you increase past 32 the kernel will break since features become larger than 64kb
+        line_arg='provider',
+        line_vals=['triton', 'torch'],
+        line_names=['Triton', 'Torch'],
+        styles=[('blue', '-'), ('green', '-')],
+        ylabel='GB/s',
+        plot_name='layer-norm-backward',
+        args={'M': 4096, 'dtype': torch.float16, 'mode': 'backward'},
+    )
+)
+
+def benchmark(M, N, dtype, provider, mode='backward', eps=1e-5, device=DEVICE):
+    # create data
+    x_shape = (M, N)
+    w_shape = (N, )
+    weight = torch.rand(w_shape, dtype=dtype, device=device, requires_grad=True)
+    bias = torch.rand(w_shape, dtype=dtype, device=device, requires_grad=True)
+    x = -2.3 + 0.5 * torch.randn(x_shape, dtype=dtype, device=device)#, requires_grad=True)
+    dLdy = .1 * torch.randn_like(x)
+    x.requires_grad_(True) 
+        # setting this here instead of x's initial definition means the graph doesn't have to move through the -2.3 and 0.5 operations
+    quantiles = [0.5, 0.05, 0.95]
+
+    def y_fwd():
+        if provider == "triton":
+            return layernorm(x, w_shape, weight, bias, eps) 
+        if provider == "torch":
+            return torch.nn.functional.layer_norm(x, w_shape, weight, bias, eps) 
+
+    # forward pass
+    if mode == 'forward':
+        gbps = lambda ms: 2 * x.numel() * x.element_size() * 1e-9 / (ms * 1e-3)
+        ms, min_ms, max_ms = triton.testing.do_bench(y_fwd, quantiles=quantiles, rep=500)
+    # backward pass
+    if mode == 'backward':
+        y = y_fwd()
+        gbps = lambda ms: 3 * x.numel() * x.element_size() * 1e-9 / (ms * 1e-3)  # noqa: F811, E704
+        ms, min_ms, max_ms = triton.testing.do_bench(lambda: y.backward(dLdy, retain_graph=True), quantiles=quantiles,
+                                                     grad_to_none=[x], rep=500)
+    return gbps(ms), gbps(max_ms), gbps(min_ms)
+
+
+
+
+
+if __name__ == "__main__":
+    test_layernorm_kernel(1151, 8192, torch.float16)
+
+    import sys
+    if len(sys.argv) > 1 and sys.argv[1] == "--benchmark":
+        benchmark.run(save_path='.', print_data=False)
